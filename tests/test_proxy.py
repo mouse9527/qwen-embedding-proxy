@@ -1,4 +1,5 @@
 """Proxy tests against a fake Model Studio embeddings endpoint (limit 20, like the real one)."""
+import asyncio
 import json
 import logging
 
@@ -19,8 +20,10 @@ def number(text):
 class FakeUpstream:
     """Records each request; answers like Model Studio: the embedding of text 't<n>' is [n, n + 0.5]."""
 
-    def __init__(self, fail_on_call=None, fail_status=429, reverse=False, drop_one=False):
+    def __init__(self, fail_on_call=None, fail_status=429, reverse=False, drop_one=False, delay=0.0, index_mode=None):
         self.calls = []
+        self.delay = delay
+        self.index_mode = index_mode  # None, "missing", "duplicate" or "string": a malformed index in each answer
         self.fail_on_call = fail_on_call
         self.fail_status = fail_status
         self.reverse = reverse
@@ -30,6 +33,8 @@ class FakeUpstream:
         raw = await request.read()
         body = json.loads(raw)
         self.calls.append({"auth": request.headers.get("Authorization"), "raw": raw, "body": body})
+        if self.delay:
+            await asyncio.sleep(self.delay)
         if self.fail_on_call is not None and len(self.calls) == self.fail_on_call:
             return web.json_response({"error": {"message": "slow down", "type": "rate_limit", "code": "Throttling"}},
                                      status=self.fail_status)
@@ -40,6 +45,13 @@ class FakeUpstream:
                                      status=400)
         data = [{"object": "embedding", "index": i, "embedding": [number(t), number(t) + 0.5]}
                 for i, t in enumerate(texts)]
+        if self.index_mode == "missing":
+            for item in data:
+                del item["index"]
+        elif self.index_mode == "duplicate":
+            data[-1]["index"] = 0
+        elif self.index_mode == "string":
+            data[0]["index"] = "0"
         if self.reverse:
             data.reverse()
         if self.drop_one:
@@ -49,12 +61,13 @@ class FakeUpstream:
                                   "id": f"req-{len(self.calls)}"})
 
 
-async def start(fake):
+async def start(fake, timeout=5, deadline=10):
     up_app = web.Application()
     up_app.router.add_post("/compatible-mode/v1/embeddings", fake.handle)
     up = TestServer(up_app)
     await up.start_server()
-    cfg = {"upstream": str(up.make_url("/compatible-mode/v1")), "max_batch": LIMIT, "timeout": 5}
+    cfg = {"upstream": str(up.make_url("/compatible-mode/v1")), "max_batch": LIMIT, "timeout": timeout,
+           "deadline": deadline}
     client = TestClient(TestServer(make_app(cfg)))
     await client.start_server()
     return up, client
@@ -146,6 +159,48 @@ async def test_a_chunk_with_missing_items_is_a_502_not_a_short_result():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("index_mode", ["missing", "duplicate", "string"])
+async def test_a_chunk_without_exact_integer_indexes_is_a_502(index_mode):
+    # Out of order as well, so a guessed index would bind vectors to the wrong texts.
+    fake = FakeUpstream(index_mode=index_mode, reverse=True)
+    up, client = await start(fake)
+    try:
+        r = await client.post("/v1/embeddings", headers={"Authorization": AUTH},
+                              json={"model": "m", "input": texts(25)})
+        assert r.status == 502
+        assert (await r.json())["error"]["code"] == "upstream_malformed"
+    finally:
+        await client.close(); await up.close()
+
+
+@pytest.mark.asyncio
+async def test_one_deadline_covers_all_chunks_and_stops_sending_when_spent():
+    # Each chunk (0.3 s) is well inside the per-call limit (1 s); together they are not inside the 0.5 s deadline.
+    fake = FakeUpstream(delay=0.3)
+    up, client = await start(fake, timeout=1, deadline=0.5)
+    try:
+        r = await client.post("/v1/embeddings", headers={"Authorization": AUTH},
+                              json={"model": "m", "input": texts(60)})
+        assert r.status == 504
+        assert (await r.json())["error"]["code"] == "upstream_timeout"
+        await asyncio.sleep(0.5)
+        assert len(fake.calls) == 2  # chunk 2 got only the 0.2 s left; chunk 3 is never sent
+    finally:
+        await client.close(); await up.close()
+
+
+@pytest.mark.asyncio
+async def test_a_forwarded_request_is_bound_by_the_deadline_too():
+    fake = FakeUpstream(delay=0.4)
+    up, client = await start(fake, timeout=5, deadline=0.2)
+    try:
+        r = await client.post("/v1/embeddings", headers={"Authorization": AUTH}, json={"model": "m", "input": texts(3)})
+        assert r.status == 504
+    finally:
+        await client.close(); await up.close()
+
+
+@pytest.mark.asyncio
 async def test_no_bearer_is_refused_before_any_upstream_call():
     fake = FakeUpstream()
     up, client = await start(fake)
@@ -160,7 +215,7 @@ async def test_no_bearer_is_refused_before_any_upstream_call():
 
 @pytest.mark.asyncio
 async def test_unreachable_upstream_is_a_502():
-    cfg = {"upstream": "http://127.0.0.1:9/compatible-mode/v1", "max_batch": LIMIT, "timeout": 2}
+    cfg = {"upstream": "http://127.0.0.1:9/compatible-mode/v1", "max_batch": LIMIT, "timeout": 2, "deadline": 5}
     client = TestClient(TestServer(make_app(cfg)))
     await client.start_server()
     try:
@@ -211,6 +266,18 @@ def test_merge_rejects_wrong_counts_and_bad_indexes():
         merge([{"data": [{"index": 3, "embedding": [1.0]}]}], [1])
     with pytest.raises(ValueError):
         merge([{"data": ["x"]}], [1])
+    two = [{"embedding": [1.0]}, {"embedding": [2.0]}]
+    for bad in ([{**two[0]}, {**two[1]}],  # no index at all
+                [{**two[0], "index": 1}, {**two[1]}],  # one missing
+                [{**two[0], "index": 0}, {**two[1], "index": 0}],  # duplicate
+                [{**two[0], "index": "0"}, {**two[1], "index": 1}],  # not an integer
+                [{**two[0], "index": False}, {**two[1], "index": True}]):  # bools are not indexes
+        with pytest.raises(ValueError):
+            merge([{"data": bad}], [2])
+    with pytest.raises(ValueError):
+        merge([["not", "an", "object"]], [3])
+    swapped = merge([{"data": [{**two[0], "index": 1}, {**two[1], "index": 0}]}], [2])
+    assert [d["embedding"] for d in swapped["data"]] == [[2.0], [1.0]]
 
 
 def test_config_requires_only_upstream_url_and_holds_no_credentials():
@@ -221,5 +288,7 @@ def test_config_requires_only_upstream_url_and_holds_no_credentials():
         config_from_env({"UPSTREAM_URL": "wss://x"})
     with pytest.raises(SystemExit):
         config_from_env({"UPSTREAM_URL": "https://x", "MAX_BATCH": "0"})
+    with pytest.raises(SystemExit):
+        config_from_env({"UPSTREAM_URL": "https://x", "REQUEST_DEADLINE_SECONDS": "0"})
     assert config_from_env({"UPSTREAM_URL": "https://x/compatible-mode/v1/"}) == {
-        "upstream": "https://x/compatible-mode/v1", "max_batch": 20, "timeout": 30.0}
+        "upstream": "https://x/compatible-mode/v1", "max_batch": 20, "timeout": 30.0, "deadline": 100.0}

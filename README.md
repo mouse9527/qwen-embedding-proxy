@@ -12,8 +12,9 @@
 | `input` 是字符串、≤ `MAX_BATCH` 条的列表，或不是字符串列表（token 数组等） | **原样转发**：请求体逐字节不变，上游的状态码和响应体原样返回 |
 | `input` 是 > `MAX_BATCH` 条的字符串列表 | 按 `MAX_BATCH` 条一块**依次**发给上游，其它字段（`model`、`encoding_format`、`dimensions` …）每块原样带上；`data` 按块拼接，`index` 加上块的偏移；`usage` 各整数字段求和；其余字段取第一块 |
 | 任一块非 200 | 立刻停止，**原样返回该块的状态码和响应体**（不返回部分结果）——调用方看到的错误和直连百炼时一样，Mem0 的逐条退化照常工作 |
-| 某块 200 但条数 / index 不对 | 502 `upstream_malformed` |
-| 上游连不上 / 超时 | 502 / 504 `upstream_unreachable` |
+| 某块 200 但条数不对，或 `index` 不是恰好 `0..n-1` 的整数（缺失、重复、类型不对都算） | 502 `upstream_malformed`——index 是向量和文本的唯一对应关系，不猜 |
+| 上游连不上 | 502 `upstream_unreachable` |
+| 单次上游调用超过 `UPSTREAM_TIMEOUT_SECONDS`，或整个请求超过 `REQUEST_DEADLINE_SECONDS` | 504 `upstream_timeout`；整体截止时间覆盖所有块，用完就不再发后续块（调用方已经放弃时不再白白计费） |
 | 没有 `Authorization: Bearer …` | 401，不连上游 |
 
 - **不持有任何凭据**：调用方（LiteLLM）的 `Authorization` 原样转发给百炼。谁能访问本代理，必须靠 NetworkPolicy 限制（部署里只放行 `app=lite-llm`）。
@@ -26,7 +27,8 @@
 |---|---|---|---|
 | `UPSTREAM_URL` | 是 | — | 百炼 OpenAI 兼容基址，到 `/compatible-mode/v1` 为止（代理拼上 `/embeddings`） |
 | `MAX_BATCH` | 否 | `20` | 每块最多条数 |
-| `UPSTREAM_TIMEOUT_SECONDS` | 否 | `30` | 每块的上游超时 |
+| `UPSTREAM_TIMEOUT_SECONDS` | 否 | `30` | 单次上游调用的超时 |
+| `REQUEST_DEADLINE_SECONDS` | 否 | `100` | 整个请求（所有块合计）的截止时间；要小于调用方的超时（LiteLLM `timeout: 120`） |
 | `PORT` / `HOST` / `LOG_LEVEL` | 否 | `8080` / `0.0.0.0` / `INFO` | |
 
 路由：`POST /v1/embeddings`（同 `/embeddings`）、`GET /healthz`。

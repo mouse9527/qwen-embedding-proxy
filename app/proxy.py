@@ -11,6 +11,9 @@ between LiteLLM and Model Studio:
          unchanged; data[] concatenated with each index shifted by its chunk's offset; usage summed
       -> the first chunk that does not answer 200 ends the request: its status and body are returned as they are,
          so the caller sees the upstream error it would have seen without the proxy (no partial results)
+  every request
+      -> one deadline (REQUEST_DEADLINE_SECONDS, below the caller's own timeout) across all its upstream calls; once it
+         is spent no further chunk is sent and the caller gets 504
 
 The proxy holds no credentials: the caller's Authorization header is forwarded unchanged and calls without a bearer
 token are refused with 401. Input texts, embeddings and keys are never logged; only counts, statuses and latencies.
@@ -75,14 +78,16 @@ def merge(responses, sizes):
     usage = {}
     offset = 0
     for response, size in zip(responses, sizes):
-        items = response.get("data")
+        items = response.get("data") if isinstance(response, dict) else None
         if not isinstance(items, list) or len(items) != size or not all(isinstance(i, dict) for i in items):
             raise ValueError(f"chunk returned {len(items) if isinstance(items, list) else 'no'} items for {size} inputs")
-        ordered = sorted(items, key=lambda item: item.get("index", 0))
-        if [item.get("index", n) for n, item in enumerate(ordered)] != list(range(size)):
-            raise ValueError("chunk indexes are not 0..n-1")
-        for n, item in enumerate(ordered):
-            data.append({**item, "index": offset + n})
+        # Every item must carry its own integer index, together exactly 0..n-1: the index is the only thing that ties a
+        # vector to its text, so a missing, duplicate or non-integer one fails the request rather than being guessed.
+        indexes = [item.get("index") for item in items]
+        if not all(type(i) is int for i in indexes) or sorted(indexes) != list(range(size)):
+            raise ValueError("chunk indexes are not exactly the integers 0..n-1")
+        for item in sorted(items, key=lambda item: item["index"]):
+            data.append({**item, "index": offset + item["index"]})
         for key, value in (response.get("usage") or {}).items():
             if isinstance(value, int) and not isinstance(value, bool):
                 usage[key] = usage.get(key, 0) + value
@@ -92,6 +97,14 @@ def merge(responses, sizes):
     if usage:
         merged["usage"] = usage
     return merged
+
+
+def _budget(cfg, deadline):
+    """The timeout for the next upstream call: the per-call limit, cut to what is left of the request's deadline."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("request deadline spent")
+    return ClientTimeout(total=min(cfg["timeout"], remaining))
 
 
 async def _post(session, url, authorization, body, timeout):
@@ -113,13 +126,16 @@ async def embeddings(request):
     parts = chunks_of(payload, cfg["max_batch"])
     session = request.app[HTTP]
     url = cfg["upstream"] + "/embeddings"
-    timeout = ClientTimeout(total=cfg["timeout"])
     started = time.monotonic()
+    # One deadline for the whole request, below the caller's own timeout (LiteLLM: 120 s): once the caller has given up
+    # there is no point in sending further chunks, each of which Model Studio bills.
+    deadline = started + cfg["deadline"]
     inputs = count_inputs(payload)
+    responses = []
 
     try:
         if parts is None:
-            status, body, content_type = await _post(session, url, authorization, raw, timeout)
+            status, body, content_type = await _post(session, url, authorization, raw, _budget(cfg, deadline))
             if status != 200:
                 code, kind = _error_fields(body)
                 log.info("pass inputs=%s status=%d code=%s type=%s ms=%d", inputs, status, code, kind,
@@ -128,10 +144,9 @@ async def embeddings(request):
                 log.info("pass inputs=%s status=200 ms=%d", inputs, (time.monotonic() - started) * 1000)
             return web.Response(status=status, body=body, headers={"Content-Type": content_type})
 
-        responses = []
         for n, part in enumerate(parts):
             body_out = json.dumps({**payload, "input": part}, ensure_ascii=False).encode()
-            status, body, content_type = await _post(session, url, authorization, body_out, timeout)
+            status, body, content_type = await _post(session, url, authorization, body_out, _budget(cfg, deadline))
             if status != 200:
                 code, kind = _error_fields(body)
                 log.info("split inputs=%d chunks=%d failed_chunk=%d status=%d code=%s type=%s ms=%d", inputs,
@@ -140,9 +155,12 @@ async def embeddings(request):
             responses.append(json.loads(body))
         merged = merge(responses, [len(p) for p in parts])
     except (ClientError, TimeoutError) as exc:  # the exception type only; its text could echo request headers
-        log.warning("upstream unreachable inputs=%s error=%s ms=%d", inputs, type(exc).__name__,
-                    (time.monotonic() - started) * 1000)
-        return _error(504 if isinstance(exc, TimeoutError) else 502, "upstream unreachable", "upstream_unreachable")
+        timed_out = isinstance(exc, TimeoutError)
+        log.warning("upstream %s inputs=%s at_chunk=%d error=%s ms=%d", "timeout" if timed_out else "unreachable",
+                    inputs, len(responses), type(exc).__name__, (time.monotonic() - started) * 1000)
+        if timed_out:
+            return _error(504, "upstream timed out", "upstream_timeout")
+        return _error(502, "upstream unreachable", "upstream_unreachable")
     except ValueError as exc:  # a 200 chunk that is not a well-formed embeddings response
         log.warning("upstream response malformed inputs=%d reason=%s", inputs, exc)
         return _error(502, "upstream returned a malformed embeddings response", "upstream_malformed")
@@ -184,14 +202,16 @@ def config_from_env(env=os.environ):
     try:
         max_batch = int(env.get("MAX_BATCH", "20"))
         timeout = float(env.get("UPSTREAM_TIMEOUT_SECONDS", "30"))
+        deadline = float(env.get("REQUEST_DEADLINE_SECONDS", "100"))
     except ValueError:
-        raise SystemExit("MAX_BATCH must be an integer and UPSTREAM_TIMEOUT_SECONDS a number") from None
-    if max_batch < 1 or timeout <= 0:
-        raise SystemExit("MAX_BATCH and UPSTREAM_TIMEOUT_SECONDS must be positive")
+        raise SystemExit("MAX_BATCH must be an integer, UPSTREAM_TIMEOUT_SECONDS and REQUEST_DEADLINE_SECONDS numbers") from None
+    if max_batch < 1 or timeout <= 0 or deadline <= 0:
+        raise SystemExit("MAX_BATCH, UPSTREAM_TIMEOUT_SECONDS and REQUEST_DEADLINE_SECONDS must be positive")
     return {
         "upstream": upstream,  # https://<workspace>.cn-beijing.maas.aliyuncs.com/compatible-mode/v1
         "max_batch": max_batch,
-        "timeout": timeout,
+        "timeout": timeout,  # per upstream call
+        "deadline": deadline,  # whole request, all chunks; keep it below the caller's timeout (LiteLLM 120 s)
     }
 
 
