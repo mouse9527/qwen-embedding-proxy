@@ -1,9 +1,9 @@
 # qwen-embedding-proxy
 
-给阿里云百炼（Model Studio）OpenAI 兼容 embeddings 接口用的拆批代理。百炼一次最多接受 **20** 条输入，超过直接 400；Mem0 等客户端一次会发最多 100 条，LiteLLM 只能原样转发或拒绝（实测见 home 项目 M-310）。这个代理放在 LiteLLM 和百炼之间：
+给阿里云百炼（Model Studio）OpenAI 兼容 embeddings 接口用的拆批代理。百炼一次最多接受 **20** 条输入，超过直接 400；Mem0 等客户端一次会发最多 100 条，LiteLLM 只能原样转发或拒绝。这个代理放在 LiteLLM 和百炼之间：
 
 ```
-调用方 ──► LiteLLM（凭据 api_base = http://qwen-embedding-proxy.app.svc:8080/v1）──► 本代理 ──► 百炼 compatible-mode/v1/embeddings
+调用方 ──► LiteLLM（凭据 api_base = http://<本代理地址>:8080/v1）──► 本代理 ──► 百炼 compatible-mode/v1/embeddings
 ```
 
 ## 行为
@@ -36,5 +36,5 @@
 ## 开发与发布
 - 测试只在 GitHub Actions 里跑（`pytest -q`，假上游，限 20 条，和真实百炼一致）。
 - 每次 push：测试 → 仓库凭据扫描 → 构建 → 冒烟（缺 `UPSTREAM_URL` 拒绝启动、只读根文件系统 uid 1000、无 token 401、上游不通 502 且日志里没有 token 和原文）→ 推送 `ghcr.io/mouse9527/qwen-embedding-proxy:sha-<short>`（任何分支）；`main` 另推 `latest`。
-- 部署：`mouse9527/k8s` `deployment/app/qwen-embedding-proxy.yaml`，经 Nexus 按 digest 拉取（digest 见 CI run summary）。
+- 部署：按 digest 拉取镜像（digest 见 CI run summary）。
 - 参照：同模式的 `mouse9527/qwen-realtime-proxy`。
